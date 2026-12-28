@@ -8,6 +8,8 @@ export const DEFAULT_CONFIG = Object.freeze({
   apiUrl: '/api',
   defaultChannels: ['#general'],
   allowInsecure: false,
+  apiEnabled: false,
+  sendLimit: 24,
 });
 
 /** Validate and fill a /config.json object. Unknown keys are ignored. */
@@ -21,6 +23,10 @@ export function normalizeConfig(raw) {
     apiUrl: str(c.apiUrl, DEFAULT_CONFIG.apiUrl),
     defaultChannels: [...new Set(chans.map((x) => normalizeChannelName(String(x))).filter(Boolean))],
     allowInsecure: c.allowInsecure === true,
+    // Sidecar features are on only when the gateway says an API upstream exists.
+    apiEnabled: c.apiEnabled === true,
+    // Lines per 10 s; keep below ircd's flood_lines_per_window.
+    sendLimit: Number.isInteger(c.sendLimit) && c.sendLimit >= 5 && c.sendLimit <= 1000 ? c.sendLimit : DEFAULT_CONFIG.sendLimit,
   };
 }
 

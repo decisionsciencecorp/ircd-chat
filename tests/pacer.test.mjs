@@ -95,3 +95,19 @@ test('re-entrant enqueue from send keeps order', () => {
 test('rejects a non-positive limit', () => {
   assert.throws(() => createPacer({ send() {}, limit: 0 }));
 });
+
+test('background lines wait behind user traffic and leave headroom', () => {
+  const { clock, out, pacer } = setup({ limit: 6, windowMs: 1000 });
+  for (const l of ['b1', 'b2', 'b3', 'b4', 'b5', 'b6']) pacer.enqueueBackground(l);
+  assert.equal(out.length, 4);
+  assert.equal(pacer.pending(), 2);
+  assert.equal(pacer.pendingForeground(), 0);
+  pacer.enqueue('msg');
+  pacer.enqueueUrgent('PONG');
+  assert.deepEqual(out.slice(4).map((x) => x[1]), ['msg', 'PONG']);
+  pacer.enqueue('next');
+  assert.equal(pacer.pendingForeground(), 1);
+  clock.advance(1000);
+  assert.deepEqual(out.slice(6).map((x) => x[1]), ['next', 'b5', 'b6']);
+  assert.equal(pacer.pending(), 0);
+});

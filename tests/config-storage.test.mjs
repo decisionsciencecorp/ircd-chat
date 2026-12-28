@@ -10,7 +10,12 @@ test('normalizeConfig fills defaults and sanitizes', () => {
     apiUrl: '/api',
     defaultChannels: ['#general'],
     allowInsecure: false,
+    apiEnabled: false,
+    sendLimit: 24,
   });
+  assert.equal(normalizeConfig({ sendLimit: 100 }).sendLimit, 100);
+  assert.equal(normalizeConfig({ sendLimit: 2 }).sendLimit, 24);
+  assert.equal(normalizeConfig({ sendLimit: '100' }).sendLimit, 24);
   const c = normalizeConfig({
     workspace: '  Org chat ',
     ircUrl: 'wss://irc.example/irc',
@@ -23,6 +28,8 @@ test('normalizeConfig fills defaults and sanitizes', () => {
   assert.equal(c.allowInsecure, false, 'only boolean true enables insecure');
   assert.equal(normalizeConfig({ allowInsecure: true }).allowInsecure, true);
   assert.deepEqual(normalizeConfig({ defaultChannels: 'nope' }).defaultChannels, ['#general']);
+  assert.equal(normalizeConfig({ apiEnabled: true }).apiEnabled, true);
+  assert.equal(normalizeConfig({ apiEnabled: 'yes' }).apiEnabled, false, 'only boolean true');
 });
 
 test('resolveIrcUrl follows the page scheme', () => {

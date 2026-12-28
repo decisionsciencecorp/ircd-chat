@@ -297,6 +297,34 @@ class StaticTests(GatewayTestCase):
         self.assertEqual(cfg["apiUrl"], "/api")
         self.assertEqual(cfg["defaultChannels"], ["#general"])
         self.assertIs(cfg["allowInsecure"], False)
+        self.assertIs(cfg["apiEnabled"], True)
+
+    def test_config_json_api_enabled_follows_upstream(self):
+        none = self.start_gateway(api_upstream=None)
+        cfg = json.loads(self.get("/config.json", server=none)[1])
+        self.assertIs(cfg["apiEnabled"], False)
+        # An explicit operator setting wins (a proxy may route /api itself).
+        forced = gateway.build_settings(
+            public_dir=self.public,
+            irc_upstream=f"ws://127.0.0.1:{self.upstream.port}/",
+            allow_plain_upstream=True,
+            client_config={"apiEnabled": True},
+        )
+        self.assertIs(forced.client_config["apiEnabled"], True)
+        bogus = gateway.build_settings(
+            public_dir=self.public,
+            irc_upstream=f"ws://127.0.0.1:{self.upstream.port}/",
+            allow_plain_upstream=True,
+            client_config={"apiEnabled": "yes"},
+        )
+        self.assertIs(bogus.client_config["apiEnabled"], False)
+
+    def test_csp_allows_blob_images_only(self):
+        r, _ = self.get("/")
+        csp = r.getheader("Content-Security-Policy")
+        self.assertIn("img-src 'self' data: blob:;", csp)
+        self.assertIn("script-src 'self';", csp)
+        self.assertEqual(csp.count("blob:"), 1)
 
     def test_path_traversal_refused(self):
         for path in [

@@ -6,6 +6,16 @@
 
 import { casefold, isChannelName } from './irc.js';
 import {
+  addReaction,
+  applyDelete,
+  applyEdit,
+  applyInfo,
+  mergeApiMessages,
+  parseConvLabel,
+  removeReaction,
+  resolveRoot,
+} from './meta.js';
+import {
   addHistory,
   addMessage,
   addSystem,
@@ -30,6 +40,27 @@ export function createState() {
     toasts: [], // {id, text, level}
     registeredOnce: false, // true after the first 001 of this sign-in
     seq: 0,
+    side: createSide(),
+  };
+}
+
+/** Sidecar-backed state (features.js owns it; see docs/TESTING.md). */
+export function createSide() {
+  const list = () => ({ key: null, items: [], hasMore: false, loading: false, error: null, loaded: false });
+  return {
+    status: 'off', // off | connecting | ok | down
+    people: null, // configured account names, once loaded
+    members: new Set(), // channel keys the sidecar confirmed membership of
+    activityUnread: 0,
+    activity: list(),
+    saves: list(),
+    files: list(),
+    pins: list(),
+    search: { query: '', results: [], hasMore: false, loading: false, error: null },
+    thread: null, // {key, root, loading, error}
+    highlight: null, // {key, msgid, where: 'main'|'thread', seq}
+    uploads: [], // {id, key, name, size, status: 'uploading'|'error', error}
+    blobRev: 0,
   };
 }
 
@@ -44,6 +75,13 @@ function newConversation(name, type) {
     members: new Map(), // key -> {nick, op}
     namesBuffer: null,
     log: createLog(),
+    unread: 0,
+    mentions: 0,
+    lastRead: null,
+    divider: null, // {lastRead, count} captured when opened unread
+    manualUnread: false, // "Mark unread": do not auto-mark read until reopened
+    contextView: null, // {anchor, msgids} when showing a jump that is not contiguous
+    ghost: false, // DM to a name the sidecar does not know
   };
 }
 
@@ -65,7 +103,7 @@ export function ensureUser(state, nick) {
   const key = casefold(nick);
   let u = state.users.get(key);
   if (!u) {
-    u = { nick, away: false, awayMessage: null, account: null };
+    u = { nick, away: false, awayMessage: null, account: null, offline: true };
     state.users.set(key, u);
   } else if (u.nick !== nick) {
     u.nick = nick; // case change
@@ -169,6 +207,7 @@ export function reduce(state, action) {
       const conv = ensureConversation(state, a.channel, 'channel');
       if (conv.name !== a.channel && isSelf(state, a.nick)) conv.name = a.channel;
       const u = ensureUser(state, a.nick);
+      u.offline = false;
       if (a.account) u.account = a.account;
       if (isSelf(state, a.nick)) {
         conv.joined = true;
@@ -252,7 +291,7 @@ export function reduce(state, action) {
       const conv = ensureConversation(state, a.channel, 'channel');
       if (!conv.namesBuffer) conv.namesBuffer = new Map();
       for (const n of a.names) {
-        ensureUser(state, n.nick);
+        ensureUser(state, n.nick).offline = false;
         conv.namesBuffer.set(casefold(n.nick), { nick: n.nick, op: n.op });
       }
       break;
@@ -322,8 +361,23 @@ export function reduce(state, action) {
       break;
     }
 
+    case 'whoEnd': {
+      // Everyone the WHO sweep did not list is offline.
+      const seen = new Set((a.seen || []).map(casefold));
+      for (const [key, u] of state.users) {
+        if (a.mask !== '*' && key !== casefold(a.mask)) continue;
+        if (!seen.has(key) && !isSelf(state, u.nick)) {
+          u.offline = true;
+          u.away = false;
+          u.awayMessage = null;
+        }
+      }
+      break;
+    }
+
     case 'away': {
       const u = ensureUser(state, a.nick);
+      u.offline = false;
       u.away = a.message != null;
       u.awayMessage = a.message ?? null;
       if (isSelf(state, a.nick)) {
@@ -350,7 +404,7 @@ export function reduce(state, action) {
         u.offline = false;
         if (a.account) u.account = a.account;
       }
-      addMessage(conv.log, {
+      a.result = addThreadAware(conv, {
         msgid: a.msgid,
         author: a.author,
         account: a.account,
@@ -358,19 +412,24 @@ export function reduce(state, action) {
         time: a.time,
         tags: a.tags,
         kind: a.kind || 'privmsg',
+        replyTo: a.replyTo,
+        fileId: a.fileId,
       });
       break;
     }
 
     case 'localEcho': {
       const conv = ensureConversation(state, a.target);
-      addMessage(conv.log, {
+      a.result = addThreadAware(conv, {
         id: a.id,
         author: state.self.nick,
         account: state.self.account,
         text: a.text,
         time: a.time,
         pending: a.pending,
+        replyTo: a.replyTo,
+        file: a.file,
+        fileId: a.fileId,
       });
       break;
     }
@@ -383,9 +442,10 @@ export function reduce(state, action) {
         time: a.time,
         tags: a.tags,
         account: a.account,
+        fileId: a.fileId,
       });
       if (!hit) {
-        addMessage(conv.log, {
+        a.result = addThreadAware(conv, {
           msgid: a.msgid,
           author: state.self.nick,
           account: a.account,
@@ -393,10 +453,137 @@ export function reduce(state, action) {
           time: a.time,
           tags: a.tags,
           kind: a.kind || 'privmsg',
+          replyTo: a.replyTo,
+          fileId: a.fileId,
         });
+      } else {
+        a.result = { msg: hit, added: false };
       }
       break;
     }
+
+    case 'reaction': {
+      const conv = getConversation(state, a.target);
+      const msg = conv && conv.log.byMsgid.get(a.msgid);
+      if (!msg) break;
+      const changed = a.remove ? removeReaction(msg, a.reaction, a.account) : addReaction(msg, a.reaction, a.account);
+      if (changed) conv.log.rev++;
+      a.result = { msg, changed };
+      break;
+    }
+
+    case 'edit': {
+      const conv = getConversation(state, a.target);
+      if (conv) a.result = applyEdit(conv.log, a.msgid, a.text, { account: a.account, nick: a.nick });
+      break;
+    }
+
+    case 'delete': {
+      const conv = getConversation(state, a.target);
+      if (conv) a.result = applyDelete(conv.log, a.msgid, { account: a.account, nick: a.nick });
+      break;
+    }
+
+    case 'tagInfo': {
+      // Sidecar state for loaded messages (channel tags, or full messages).
+      const conv = getConversation(state, a.target);
+      if (!conv) break;
+      for (const info of a.items || []) {
+        const msg = conv.log.byMsgid.get(info.msgid);
+        if (msg) applyInfo(msg, info, { fullText: Boolean(a.fullText) });
+      }
+      conv.log.rev++;
+      break;
+    }
+
+    case 'apiPage': {
+      // A page of sidecar messages. `kind`: 'latest' | 'before' set the paging
+      // state; 'detached' adds out-of-band messages (threads, contexts).
+      const conv = a.create
+        ? ensureConversation(state, a.target, a.convType)
+        : getConversation(state, a.target);
+      if (!conv) break;
+      a.result = mergeApiMessages(conv.log, a.messages, { detached: a.kind === 'detached' });
+      if (a.kind === 'latest' || a.kind === 'before') {
+        if (a.kind === 'before' || !conv.log.apiLoaded) conv.log.reachedStart = !a.hasMore;
+        conv.log.apiLoaded = true;
+        conv.log.loadingOlder = false;
+      }
+      break;
+    }
+
+    case 'pinned': {
+      const conv = getConversation(state, a.target);
+      const msg = conv && conv.log.byMsgid.get(a.msgid);
+      if (!msg) break;
+      msg.pinned = Boolean(a.pinned) && !msg.deleted;
+      conv.log.rev++;
+      break;
+    }
+
+    case 'fileInfo': {
+      const conv = getConversation(state, a.target);
+      if (!conv) break;
+      for (const msg of conv.log.items) {
+        if (a.msgid ? msg.msgid === a.msgid : msg.fileId === a.fileId) {
+          msg.file = a.file || null;
+          if (!a.file && !a.msgid) msg.fileId = null; // the file was deleted
+          if (a.file) msg.fileId = a.file.id;
+        }
+      }
+      conv.log.rev++;
+      break;
+    }
+
+    case 'unread': {
+      // Entries in the GET /v1/unread shape. `replace` zeroes conversations
+      // the list does not mention.
+      const seen = new Set();
+      for (const e of a.entries || []) {
+        const p = parseConvLabel(e.conv);
+        if (!p) continue;
+        let conv = state.conversations.get(p.key);
+        if (!conv && p.type === 'dm' && e.unread > 0 && a.createDms) {
+          conv = ensureConversation(state, p.name, 'dm');
+          ensureUser(state, p.name);
+        }
+        if (!conv) continue;
+        seen.add(conv.key);
+        conv.unread = Number(e.unread) || 0;
+        conv.mentions = Number(e.mentions) || 0;
+        conv.lastRead = e.last_read || null;
+      }
+      if (a.replace) {
+        for (const c of state.conversations.values()) {
+          if (!seen.has(c.key)) {
+            c.unread = 0;
+            c.mentions = 0;
+          }
+        }
+      }
+      break;
+    }
+
+    case 'bumpUnread': {
+      const conv = getConversation(state, a.target);
+      if (!conv) break;
+      if (a.top !== false) conv.unread += 1; // thread replies count only as mentions
+      if (a.mention) conv.mentions += 1;
+      break;
+    }
+
+    case 'clearUnread': {
+      const conv = getConversation(state, a.target);
+      if (!conv) break;
+      conv.unread = 0;
+      conv.mentions = 0;
+      break;
+    }
+
+    case 'mutate':
+      // Sidecar bookkeeping owned by features.js (lists, statuses).
+      a.fn(state);
+      break;
 
     case 'sendFailed': {
       const conv = getConversation(state, a.target);
@@ -501,6 +688,18 @@ export function reduce(state, action) {
   return state;
 }
 
+/** Add a message, resolving a reply to its thread root and counting it. */
+function addThreadAware(conv, fields) {
+  const f = fields;
+  if (f.replyTo) f.replyTo = resolveRoot(conv.log, f.replyTo);
+  const r = addMessage(conv.log, f);
+  if (r.added && r.msg.replyTo) {
+    const root = conv.log.byMsgid.get(r.msg.replyTo);
+    if (root) root.replyCount += 1;
+  }
+  return r;
+}
+
 // ---------------------------------------------------------------- selectors
 
 export function channelList(state) {
@@ -535,6 +734,11 @@ export function memberList(state, conv) {
       return { nick: m.nick, op: m.op, away: Boolean(u?.away), awayMessage: u?.awayMessage || null };
     })
     .sort((x, y) => (x.op === y.op ? casefold(x.nick).localeCompare(casefold(y.nick)) : x.op ? -1 : 1));
+}
+
+export function userOffline(state, nick) {
+  const u = state.users.get(casefold(nick));
+  return !u || Boolean(u.offline);
 }
 
 export function userAway(state, nick) {

@@ -10,6 +10,8 @@ export const DEFAULT_WINDOW_MS = 10_000;
  *  - send(line): actually writes a line
  *  - enqueue(line): queue a line (FIFO)
  *  - enqueueUrgent(line): put a line at the head of the queue (PONG)
+ *  - enqueueBackground(line): queue a line behind user traffic; these leave
+ *    part of the window free so a typed message is not held up
  *  - clear(): drop queued lines and cancel the timer
  *  - pending(): number of queued lines
  */
@@ -23,6 +25,8 @@ export function createPacer({
 }) {
   if (!(limit > 0)) throw new Error('limit must be positive');
   const queue = [];
+  const background = [];
+  const backgroundLimit = Math.max(1, limit - Math.floor(limit / 3));
   const sentAt = [];
   let timer = null;
   let pumping = false;
@@ -32,6 +36,7 @@ export function createPacer({
   }
 
   function pump() {
+    if (timer !== null) clearT(timer);
     timer = null;
     if (pumping) return; // re-entrant send(): the outer loop drains the queue
     pumping = true;
@@ -45,14 +50,20 @@ export function createPacer({
   function drain() {
     let t = now();
     prune(t);
-    while (queue.length && sentAt.length < limit) {
-      const line = queue.shift();
+    for (;;) {
+      let line;
+      if (queue.length) {
+        if (sentAt.length >= limit) break;
+        line = queue.shift();
+      } else if (background.length && sentAt.length < backgroundLimit) {
+        line = background.shift();
+      } else break;
       sentAt.push(t);
       send(line);
       t = now();
       prune(t);
     }
-    if (queue.length && timer === null) {
+    if ((queue.length || background.length) && timer === null) {
       const wait = Math.max(1, sentAt[0] + windowMs - t);
       timer = setT(pump, wait);
     }
@@ -60,6 +71,7 @@ export function createPacer({
 
   function clear() {
     queue.length = 0;
+    background.length = 0;
     if (timer !== null) clearT(timer);
     timer = null;
   }
@@ -67,10 +79,14 @@ export function createPacer({
   return {
     enqueue(line) {
       queue.push(line);
-      if (timer === null && !pumping) pump();
+      if (!pumping && (timer === null || background.length)) pump();
     },
     enqueueUrgent(line) {
       queue.unshift(line);
+      if (!pumping && (timer === null || background.length)) pump();
+    },
+    enqueueBackground(line) {
+      background.push(line);
       if (timer === null && !pumping) pump();
     },
     clear,
@@ -79,6 +95,9 @@ export function createPacer({
       sentAt.length = 0;
     },
     pending() {
+      return queue.length + background.length;
+    },
+    pendingForeground() {
       return queue.length;
     },
   };

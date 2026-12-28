@@ -721,3 +721,17 @@ test('listener errors do not break dispatch', () => {
   client._debug.pacer.enqueue('PING :x');
   assert.ok(logs.includes('send failed'));
 });
+
+test('sendLimit from config paces traffic and hasUnsent reports queued messages', () => {
+  const { clock, sf, client } = makeClient({ pacing: {}, config: { sendLimit: 10 } });
+  client.refreshPresence(); // not connected yet: nothing to send
+  client.signIn('alice', 'pw');
+  const s = sf.sockets[0];
+  register(s);
+  assert.equal(client.hasUnsent(), false);
+  for (let i = 0; i < 12; i++) client.sendMessage('bob', `line ${i}`);
+  assert.equal(s.sent.length, 10);
+  assert.equal(client.hasUnsent(), true);
+  clock.advance(30_000);
+  assert.equal(client.hasUnsent(), false);
+});

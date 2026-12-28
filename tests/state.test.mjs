@@ -13,6 +13,7 @@ import {
   parseModeChanges,
   reduce,
   userAway,
+  userOffline,
 } from '../public/js/core/state.js';
 
 const T = Date.parse('2026-12-28T12:00:00Z');
@@ -336,4 +337,26 @@ test('selectors handle empty input', () => {
   assert.deepEqual(memberList(s, c).map((m) => m.nick), ['bob']);
   reduce(s, { type: 'message', target: '#c', convType: 'channel', author: 'x', text: 'hi', time: T });
   assert.equal(getConversation(s, '#c').type, 'channel');
+});
+
+test('presence is offline until seen, and WHO sweeps clear who left', () => {
+  const s = signedIn();
+  joined(s);
+  assert.equal(userOffline(s, 'bob'), false);
+  assert.equal(userOffline(s, 'nobody'), true);
+  reduce(s, { type: 'openDm', nick: 'carol' });
+  assert.equal(userOffline(s, 'carol'), true);
+  reduce(s, { type: 'who', channel: null, nick: 'carol', away: true });
+  assert.equal(userOffline(s, 'carol'), false);
+  reduce(s, { type: 'whoEnd', mask: 'carol', seen: [] });
+  assert.equal(userOffline(s, 'carol'), true);
+  assert.equal(userAway(s, 'carol'), false);
+  assert.equal(userOffline(s, 'bob'), false);
+  reduce(s, { type: 'whoEnd', mask: '*', seen: ['alice'] });
+  assert.equal(userOffline(s, 'bob'), true);
+  assert.equal(userOffline(s, 'alice'), false);
+  reduce(s, { type: 'away', nick: 'bob', message: null });
+  assert.equal(userOffline(s, 'bob'), false);
+  reduce(s, { type: 'whoEnd', mask: '*' });
+  assert.equal(userOffline(s, 'bob'), true);
 });

@@ -183,6 +183,11 @@ def build_settings(
         "allowInsecure": False,
     }
     cfg.update(client_config or {})
+    # The client turns on sidecar features (history, threads, search, files)
+    # only when an API upstream exists, unless the operator says otherwise
+    # (for example when a reverse proxy routes /api to the sidecar itself).
+    if not isinstance(cfg.get("apiEnabled"), bool):
+        cfg["apiEnabled"] = api is not None
     return Settings(
         public_dir=root,
         irc_upstream=irc,
@@ -291,7 +296,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             if not self.settings.tls and not forwarded_https:
                 connect.append(f"ws://{host}")
         csp = (
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
             f"font-src 'self'; connect-src {' '.join(connect)}; object-src 'none'; "
             "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         )

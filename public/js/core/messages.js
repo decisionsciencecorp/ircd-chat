@@ -1,9 +1,18 @@
 // Per-conversation message log.
 //
-// Messages are plain objects so later slices can attach threads, reactions,
-// and edits without changing the store:
-//   {id, msgid, author, account, text, time, tags, pending, failed, kind}
+// Messages are plain objects:
+//   {id, msgid, author, account, text, time, tags, pending, failed, kind,
+//    replyTo, replyCount, reactions, edited, deleted, pinned, file, fileId,
+//    detached}
 // kind: 'privmsg' | 'action' | 'notice' | 'system'
+//
+// Thread replies live in the same log as everything else (replyTo set) so
+// echo reconciliation, edits, deletes, and reactions find them by msgid. The
+// main timeline leaves them out (see meta.js timelineItems).
+//
+// `detached` marks a message loaded out of band (a thread, a search context)
+// that is not part of the contiguous history: it is not shown in the
+// timeline and never used as a paging cursor until history reaches it.
 
 let seq = 0;
 
@@ -21,11 +30,22 @@ export function makeMessage(fields) {
     pending: Boolean(fields.pending),
     failed: Boolean(fields.failed),
     kind: fields.kind || 'privmsg',
+    replyTo: fields.replyTo || null,
+    replyCount: Number(fields.replyCount) > 0 ? Number(fields.replyCount) : 0,
+    reactions: Array.isArray(fields.reactions)
+      ? fields.reactions.map((r) => ({ reaction: r.reaction, count: r.count, accounts: [...(r.accounts || [])] }))
+      : [],
+    edited: Boolean(fields.edited),
+    deleted: Boolean(fields.deleted),
+    pinned: Boolean(fields.pinned),
+    file: fields.file || null,
+    fileId: fields.fileId || null,
+    detached: Boolean(fields.detached),
   };
 }
 
 export function createLog() {
-  return { items: [], byMsgid: new Map(), rev: 0, reachedStart: false, loadingOlder: false };
+  return { items: [], byMsgid: new Map(), rev: 0, reachedStart: false, loadingOlder: false, apiLoaded: false };
 }
 
 /** Window for matching a msgid-less local message to its history copy. */
@@ -68,6 +88,7 @@ function attach(log, target, incoming) {
   }
   if (incoming.account) target.account = incoming.account;
   target.tags = { ...target.tags, ...incoming.tags };
+  if (incoming.fileId && !target.fileId) target.fileId = incoming.fileId;
   target.pending = false;
   target.failed = false;
 }
@@ -81,6 +102,16 @@ export function addMessage(log, fields) {
   const msg = makeMessage(fields);
   if (msg.msgid && log.byMsgid.has(msg.msgid)) {
     const existing = log.byMsgid.get(msg.msgid);
+    let changed = false;
+    if (existing.detached && !msg.detached) {
+      existing.detached = false; // history caught up with it
+      changed = true;
+    }
+    if (msg.replyTo && !existing.replyTo) {
+      existing.replyTo = msg.replyTo;
+      changed = true;
+    }
+    if (changed) log.rev++;
     return { msg: existing, added: false };
   }
   if (msg.msgid && msg.kind === 'privmsg') {
@@ -121,7 +152,7 @@ export function addPending(log, { author, account = null, text, time }) {
  * Reconcile an echo-message copy of our own line with the oldest pending
  * message with the same text (FIFO). Returns the reconciled message or null.
  */
-export function reconcileEcho(log, { text, msgid = null, time = null, tags = {}, account = null }) {
+export function reconcileEcho(log, { text, msgid = null, time = null, tags = {}, account = null, fileId = null }) {
   const target = log.items.find((m) => m.pending && m.text === text);
   if (!target) return null;
   if (msgid && log.byMsgid.has(msgid)) {
@@ -130,7 +161,7 @@ export function reconcileEcho(log, { text, msgid = null, time = null, tags = {},
     log.rev++;
     return log.byMsgid.get(msgid);
   }
-  attach(log, target, { msgid, time, tags, account });
+  attach(log, target, { msgid, time, tags, account, fileId });
   log.rev++;
   return target;
 }
@@ -176,8 +207,17 @@ export function failLatestOwn(log, author, since) {
  */
 export function oldestSelector(log) {
   for (const m of log.items) {
+    if (m.detached) continue;
     if (m.msgid && m.msgid.startsWith('dsc')) return `msgid=${m.msgid}`;
     if (m.kind === 'privmsg' && !m.pending && m.time) return `timestamp=${new Date(m.time).toISOString()}`;
+  }
+  return null;
+}
+
+/** Oldest msgid that belongs to the contiguous history (sidecar paging cursor). */
+export function oldestMsgid(log) {
+  for (const m of log.items) {
+    if (!m.detached && m.msgid && m.kind !== 'system') return m.msgid;
   }
   return null;
 }

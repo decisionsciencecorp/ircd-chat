@@ -22,6 +22,7 @@ import {
   splitFrame,
 } from './irc.js';
 import { oldestSelector } from './messages.js';
+import { reactTag, replyTag, TAGS, unreactTag } from './meta.js';
 import { createPacer } from './pacer.js';
 import { authenticateChunks, plainPayload, SASL_FAILURE_NUMERICS } from './sasl.js';
 import {
@@ -33,6 +34,7 @@ import {
 } from './state.js';
 import { createChannelMemory } from './storage.js';
 import {
+  composerLines,
   isCtcp,
   isValidNick,
   maxMessageBytes,
@@ -41,10 +43,13 @@ import {
   outgoingMessages,
   parseAction,
   sanitizeNick,
+  splitByBytes,
   stripControls,
 } from './text.js';
 
 export const REGISTRATION_TIMEOUT_MS = 30_000;
+/** Longest reaction value the sidecar keeps, in bytes. */
+export const MAX_REACTION_BYTES = 32;
 export const RECONNECT_BASE_MS = 1_000;
 export const RECONNECT_MAX_MS = 30_000;
 const JOIN_LINE_BYTES = 400;
@@ -58,6 +63,7 @@ export const MESSAGES = {
   unreachable: 'Could not reach the chat server. Try again in a moment.',
   timeout: 'Sign-in timed out. Try again in a moment.',
   notConnected: 'Not connected. Your message was not sent.',
+  noTags: 'This server does not support message tags, so that action is not available.',
 };
 
 /** Reconnect delay for attempt n (0-based), with jitter in [50%, 100%]. */
@@ -121,6 +127,7 @@ export function createClient({
   let awayIntent = null; // message while away, else null
   let localSeq = 0;
   const pendingFocus = new Set();
+  let whoSeen = []; // nicks listed by the WHO reply in progress
   const pendingPrivate = new Set();
   const opAction = new Map(); // channel key -> 'topic' | 'mode' | 'invite'
 
@@ -137,11 +144,12 @@ export function createClient({
     now,
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
+    limit: config.sendLimit,
     ...pacing,
   });
 
   const history = createHistoryQueue({
-    send: (line) => pacer.enqueue(line),
+    send: (line) => pacer.enqueueBackground(line),
     onResult: onHistoryResult,
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
@@ -168,6 +176,10 @@ export function createClient({
 
   function sendLine(line) {
     pacer.enqueue(line);
+  }
+
+  function sendBackground(line) {
+    pacer.enqueueBackground(line);
   }
 
   function hasCap(name) {
@@ -412,9 +424,10 @@ export function createClient({
     rejoin = [];
     for (const line of joinLines(channels)) sendLine(line);
     for (const c of state.conversations.values()) {
-      if (c.type === 'dm') sendLine(serializeLine('WHO', [c.name]));
+      if (c.type === 'dm') sendBackground(serializeLine('WHO', [c.name]));
     }
     if (awayIntent) sendLine(serializeLine('AWAY', [awayIntent], null, { trailing: true }));
+    emit({ type: 'ready' });
   }
 
   // ------------------------------------------------------------ incoming
@@ -430,6 +443,7 @@ export function createClient({
     } else if (isCtcp(text)) {
       return null;
     }
+    const priv = msg.command === 'PRIVMSG';
     return {
       msgid: msg.tags.msgid || null,
       author: msg.nick,
@@ -438,6 +452,8 @@ export function createClient({
       time: parseServerTime(msg.tags.time) ?? now(),
       tags: msg.tags,
       kind,
+      replyTo: priv ? replyTag(msg.tags) : null,
+      fileId: priv ? msg.tags[TAGS.file] || null : null,
     };
   }
 
@@ -457,6 +473,9 @@ export function createClient({
       ok: res.ok,
       messages,
     });
+    if (res.ok) {
+      emit({ type: 'history', target: res.target, msgids: messages.map((m) => m.msgid).filter(Boolean) });
+    }
   }
 
   function onPrivmsg(msg) {
@@ -464,18 +483,64 @@ export function createClient({
     if (!target || !msg.nick) return;
     // A NOTICE from a bare prefix (no user@host) is a server notice, not a DM.
     if (msg.command === 'NOTICE' && !msg.user && !msg.host) return;
+    const self = isSelf(state, msg.nick);
+    const channel = isChannelName(target);
+    const convName = channel || self ? target : msg.nick;
+    const editOf = msg.command === 'PRIVMSG' ? msg.tags[TAGS.edit] : null;
+    if (editOf) {
+      // An edit replaces the target's text; it is never a message of its own.
+      const action = {
+        type: 'edit',
+        target: convName,
+        msgid: editOf,
+        text: msg.params[1] ?? '',
+        account: msg.tags.account || null,
+        nick: msg.nick,
+      };
+      dispatch(action);
+      return;
+    }
     const m = messageFromLine(msg);
     if (!m) return;
-    if (isSelf(state, msg.nick)) {
+    if (self) {
       // echo-message copy of our own line (or our message from another session).
       dispatch({ type: 'echo', target, ...m });
       return;
     }
-    const channel = isChannelName(target);
-    const convName = channel ? target : msg.nick;
-    dispatch({ type: 'message', target: convName, convType: channel ? 'channel' : 'dm', ...m });
-    if (m.kind !== 'notice' && (!channel || mentionsNick(m.text, selfNick()))) {
+    const action = { type: 'message', target: convName, convType: channel ? 'channel' : 'dm', ...m };
+    dispatch(action);
+    const mention = m.kind !== 'notice' && mentionsNick(m.text, selfNick());
+    if (m.kind !== 'notice' && (!channel || mention)) {
       emit({ type: 'mention', target: convName, message: m, direct: !channel });
+    }
+    if (action.result && action.result.added) {
+      emit({ type: 'incoming', target: convName, msg: action.result.msg, channel, mention });
+    }
+  }
+
+  function onTagmsg(msg) {
+    const target = msg.params[0];
+    if (!target || !msg.nick) return;
+    const self = isSelf(state, msg.nick);
+    const convName = isChannelName(target) || self ? target : msg.nick;
+    const sender = { account: msg.tags.account || null, nick: msg.nick };
+    const del = msg.tags[TAGS.del];
+    if (del) {
+      dispatch({ type: 'delete', target: convName, msgid: del, ...sender });
+      return;
+    }
+    const parent = replyTag(msg.tags);
+    if (!parent) return; // typing and other tag-only events
+    const who = sender.account || msg.nick;
+    const un = unreactTag(msg.tags);
+    if (un) dispatch({ type: 'reaction', target: convName, msgid: parent, reaction: un, account: who, remove: true });
+    const r = reactTag(msg.tags);
+    if (r && byteLength(r) <= MAX_REACTION_BYTES) {
+      const action = { type: 'reaction', target: convName, msgid: parent, reaction: r, account: who, remove: false };
+      dispatch(action);
+      if (!self && action.result && action.result.changed) {
+        emit({ type: 'reacted', target: convName, msg: action.result.msg, actor: msg.nick, reaction: r });
+      }
     }
   }
 
@@ -487,9 +552,10 @@ export function createClient({
     const focus = self && pendingFocus.delete(key);
     dispatch({ type: 'join', channel, nick: msg.nick, account: msg.tags.account || null, focus });
     if (!self) return;
+    emit({ type: 'selfJoin', channel });
     memory.add(state.self.account, channel);
-    sendLine(serializeLine('MODE', [channel]));
-    sendLine(serializeLine('WHO', [channel]));
+    sendBackground(serializeLine('MODE', [channel]));
+    sendBackground(serializeLine('WHO', [channel]));
     if (pendingPrivate.delete(key)) {
       opAction.set(key, 'mode');
       sendLine(serializeLine('MODE', [channel, '+i']));
@@ -587,13 +653,19 @@ export function createClient({
       case 'NOTICE':
         onPrivmsg(msg);
         return;
+      case 'TAGMSG':
+        onTagmsg(msg);
+        return;
       case 'JOIN':
         onJoin(msg);
         return;
       case 'PART':
         if (!p[0] || !msg.nick) return;
         dispatch({ type: 'part', channel: p[0], nick: msg.nick });
-        if (isSelf(state, msg.nick)) memory.remove(state.self.account, p[0]);
+        if (isSelf(state, msg.nick)) {
+          memory.remove(state.self.account, p[0]);
+          emit({ type: 'selfPart', channel: p[0] });
+        }
         return;
       case 'KICK':
         if (!p[0] || !p[1]) return;
@@ -662,8 +734,15 @@ export function createClient({
       case '324':
         dispatch({ type: 'modeIs', channel: p[1], modes: p[2] || '' });
         return;
+      case '315': {
+        const mask = p[1] || '';
+        if (mask && !isChannelName(mask)) dispatch({ type: 'whoEnd', mask: mask === '0' ? '*' : mask, seen: whoSeen });
+        whoSeen = [];
+        return;
+      }
       case '352': {
         const flags = p[6] || '';
+        if (p[5]) whoSeen.push(p[5]);
         dispatch({
           type: 'who',
           channel: isChannelName(p[1]) ? p[1] : null,
@@ -696,6 +775,7 @@ export function createClient({
         return;
       case '401': {
         const nick = p[1];
+        if (nick) dispatch({ type: 'whoEnd', mask: nick, seen: [] });
         const conv = getConversation(state, nick);
         const text = `${nick} is not online.`;
         if (conv && conv.type === 'dm') dispatch({ type: 'sendFailed', target: nick, reason: text, time });
@@ -742,6 +822,16 @@ export function createClient({
     if (ready()) return true;
     dispatch({ type: 'toast', text: MESSAGES.notConnected });
     return false;
+  }
+
+  function requireTags() {
+    if (hasCap('message-tags')) return true;
+    dispatch({ type: 'toast', text: MESSAGES.noTags });
+    return false;
+  }
+
+  function selfSender() {
+    return { account: state.self.account, nick: state.self.nick };
   }
 
   const api = {
@@ -817,20 +907,91 @@ export function createClient({
       dispatch({ type: 'setActive', name });
     },
 
-    /** Send composer text to a conversation. Returns the number of lines queued. */
-    sendMessage(target, text) {
+    /**
+     * Send composer text to a conversation. Returns the number of lines queued.
+     * With `replyTo` (a msgid) every line is a thread reply.
+     */
+    sendMessage(target, text, { replyTo = null } = {}) {
       if (!target) return 0;
       if (!requireReady()) return 0;
+      if (replyTo && !requireTags()) return 0;
       const nick = selfNick();
       const parts = outgoingMessages(text, maxMessageBytes({ nick, user: nick, target }));
       const echo = hasCap('echo-message');
+      const tags = replyTo ? { [TAGS.reply]: replyTo } : null;
       for (const part of parts) {
         localSeq += 1;
-        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo });
-        sendLine(serializeLine('PRIVMSG', [target, part], null, { trailing: true }));
+        dispatch({ type: 'localEcho', id: `local-${localSeq}`, target, text: part, time: now(), pending: echo, replyTo });
+        sendLine(serializeLine('PRIVMSG', [target, part], tags, { trailing: true }));
       }
       return parts.length;
     },
+
+    /** Post an uploaded file: a PRIVMSG whose text is `url`, tagged with the file id. */
+    sendFile(target, file, url, { replyTo = null } = {}) {
+      if (!target || !file || !file.id) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const tags = { [TAGS.file]: file.id };
+      if (replyTo) tags[TAGS.reply] = replyTo;
+      localSeq += 1;
+      dispatch({
+        type: 'localEcho',
+        id: `local-${localSeq}`,
+        target,
+        text: url,
+        time: now(),
+        pending: hasCap('echo-message'),
+        replyTo,
+        file,
+        fileId: file.id,
+      });
+      sendLine(serializeLine('PRIVMSG', [target, url], tags, { trailing: true }));
+      return true;
+    },
+
+    /** Add (or with `remove`, take back) a reaction to `msgid`. */
+    react(target, msgid, reaction, { remove = false } = {}) {
+      if (!target || !msgid || !reaction) return false;
+      if (byteLength(reaction) > MAX_REACTION_BYTES) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const tags = remove ? { [TAGS.unreact]: reaction, [TAGS.reply]: msgid } : { [TAGS.react]: reaction, [TAGS.reply]: msgid };
+      dispatch({ type: 'reaction', target, msgid, reaction, account: state.self.account || state.self.nick, remove });
+      sendLine(serializeLine('TAGMSG', [target], tags));
+      return true;
+    },
+
+    /** Replace the text of our own message. Multi-line text is joined. */
+    editMessage(target, msgid, text) {
+      const lines = composerLines(text);
+      if (!target || !msgid || !lines.length) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const nick = selfNick();
+      const body = splitByBytes(lines.join(' '), maxMessageBytes({ nick, user: nick, target }))[0];
+      const action = { type: 'edit', target, msgid, text: body, ...selfSender() };
+      dispatch(action);
+      if (!action.result) return false;
+      sendLine(serializeLine('PRIVMSG', [target, body], { [TAGS.edit]: msgid }, { trailing: true }));
+      return true;
+    },
+
+    /** Delete our own message. */
+    deleteMessage(target, msgid) {
+      if (!target || !msgid) return false;
+      if (!requireReady() || !requireTags()) return false;
+      const action = { type: 'delete', target, msgid, ...selfSender() };
+      dispatch(action);
+      if (!action.result) return false;
+      sendLine(serializeLine('TAGMSG', [target], { [TAGS.del]: msgid }));
+      return true;
+    },
+
+    /** Apply a reducer action (used by features.js for sidecar data). */
+    apply(action) {
+      dispatch(action);
+      return action.result;
+    },
+
+    hasCap,
 
     join(input, { focus = true, isPrivate = false } = {}) {
       const name = normalizeChannelName(input, Number(isupport.CHANNELLEN) || 50);
@@ -907,8 +1068,18 @@ export function createClient({
         return null;
       }
       dispatch({ type: 'openDm', nick: n });
-      if (ready()) sendLine(serializeLine('WHO', [n]));
+      if (ready()) sendBackground(serializeLine('WHO', [n]));
       return n;
+    },
+
+    /** Ask who is online, so DM presence is right without a shared channel. */
+    refreshPresence() {
+      if (ready()) sendBackground(serializeLine('WHO', ['*']));
+    },
+
+    /** True while something the user sent is still waiting to go out. */
+    hasUnsent() {
+      return pacer.pendingForeground() > 0;
     },
 
     listChannels() {
