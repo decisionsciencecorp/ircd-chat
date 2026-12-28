@@ -885,7 +885,9 @@ async function main() {
     const members = memberList(state, conv);
     setText($('member-count-n'), String(members.length));
     $('member-count').setAttribute('aria-expanded', String(ui.membersOpen));
-    $('member-count').title = `${members.length} members`;
+    const noun = members.length === 1 ? 'member' : 'members';
+    setText($('member-count-label'), ` ${noun}`);
+    $('member-count').title = `${members.length} ${noun}`;
     const tabs = $('conv-tabs');
     tabs.hidden = !(conv && features.enabled);
     const tab = currentTab(conv);
