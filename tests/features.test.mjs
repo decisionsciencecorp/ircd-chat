@@ -746,6 +746,50 @@ test('pins and saves', async () => {
   assert.deepEqual(state.side.saves.items.map((x) => x.id), [1]);
 });
 
+test('saves: changes made while the list reloads are kept', async () => {
+  let saves = [
+    { id: 2, conv: '#general', done: false, message: apiMsg('dsc3', 'bob', 'two') },
+    { id: 1, conv: '#general', done: false, message: apiMsg('dsc2', 'bob', 'one') },
+  ];
+  let hold = null;
+  const t = await boot({
+    setup(sc) {
+      sc.on('GET', '/v1/saves', async () => {
+        const snapshot = saves.map((x) => ({ ...x }));
+        if (hold) await hold;
+        return { saves: snapshot, has_more: false };
+      });
+      sc.on('PUT', '/v1/saves/([^/]+)', (req) => {
+        const item = saves.find((x) => x.message.msgid === req.params[0]);
+        item.done = req.body.done;
+        return { ...item };
+      });
+      sc.on('DELETE', '/v1/saves/([^/]+)', (req) => {
+        saves = saves.filter((x) => x.message.msgid !== req.params[0]);
+        return { status: 204 };
+      });
+    },
+  });
+  const { features, state } = t;
+  await features.loadSaves();
+  const [stale2, stale1] = state.side.saves.items;
+  await features.loadSaves();
+  assert.equal(await features.setSaveDone(stale2, true), true);
+  assert.equal(state.side.saves.items[0].done, true);
+
+  let release;
+  hold = new Promise((r) => (release = r));
+  const reload = features.loadSaves();
+  await flush();
+  assert.equal(await features.removeSave(stale1), true);
+  hold = null;
+  release();
+  await reload;
+  await flush();
+  assert.deepEqual(state.side.saves.items.map((x) => x.id), [2]);
+  assert.equal(state.side.saves.loading, false);
+});
+
 test('sidecar down: visible status, inline replies, notices, and recovery', async () => {
   let down = true;
   const t = await boot({

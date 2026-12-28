@@ -52,6 +52,8 @@ export function createFeatures({
 
   let session = 0; // bumps on stop(): late async results of an old session are dropped
   let running = false;
+  let savesGen = 0; // a newer load or a local change drops an older list response
+  const listGen = { files: 0, pins: 0 };
   let hasCreds = false;
   let visible = isVisible();
   let lastActive = null;
@@ -666,6 +668,7 @@ export function createFeatures({
       return;
     }
     const gen = session;
+    const mine = ++listGen[which];
     mutate((s) => {
       const cur = s.side[which];
       const keep = cur.key === conv.key;
@@ -674,13 +677,13 @@ export function createFeatures({
     try {
       if (conv.type === 'channel' && !(await waitMember(conv.name))) throw Object.assign(new Error('not a member yet'), { status: 403 });
       const items = await fetcher(conv);
-      if (gen !== session) return;
+      if (gen !== session || mine !== listGen[which]) return;
       mutate((s) => {
         if (s.side[which].key !== conv.key) return;
         s.side[which] = { key: conv.key, items, hasMore: false, loading: false, error: null, loaded: true };
       });
     } catch (e) {
-      if (gen !== session) return;
+      if (gen !== session || mine !== listGen[which]) return;
       mutate((s) => {
         if (s.side[which].key !== conv.key) return;
         s.side[which].loading = false;
@@ -688,6 +691,14 @@ export function createFeatures({
       });
       handleError(e, which);
     }
+  }
+
+  /** Apply a confirmed save change to the current list, even if it was reloaded meanwhile. */
+  function changeSaves(apply) {
+    const reloading = state.side.saves.loading;
+    savesGen++;
+    mutate((s) => apply(s.side.saves));
+    if (reloading) features.loadSaves();
   }
 
   function loadFiles(convName, opts) {
@@ -905,19 +916,20 @@ export function createFeatures({
       const cur = state.side.saves;
       const before = more && cur.items.length ? cur.items[cur.items.length - 1].id : undefined;
       const gen = session;
+      const mine = ++savesGen;
       mutate((s) => {
         s.side.saves.loading = true;
         s.side.saves.error = null;
       });
       try {
         const data = await api.saves({ before, limit: SAVES_PAGE });
-        if (gen !== session) return;
+        if (gen !== session || mine !== savesGen) return;
         mutate((s) => {
           const items = data?.saves || [];
           s.side.saves = { key: null, items: more ? [...s.side.saves.items, ...items] : items, hasMore: Boolean(data?.has_more), loading: false, error: null, loaded: true };
         });
       } catch (e) {
-        if (gen !== session) return;
+        if (gen !== session || mine !== savesGen) return;
         mutate((s) => {
           s.side.saves.loading = false;
           s.side.saves.error = errorText(e);
@@ -930,8 +942,10 @@ export function createFeatures({
       if (!needApi()) return false;
       try {
         const data = await api.save(item.message.msgid, done);
-        mutate(() => {
-          item.done = data && typeof data.done === 'boolean' ? data.done : Boolean(done);
+        const value = data && typeof data.done === 'boolean' ? data.done : Boolean(done);
+        item.done = value;
+        changeSaves((list) => {
+          for (const x of list.items) if (x.message.msgid === item.message.msgid) x.done = value;
         });
         return true;
       } catch (e) {
@@ -945,8 +959,8 @@ export function createFeatures({
       if (!needApi()) return false;
       try {
         await api.unsave(item.message.msgid);
-        mutate((s) => {
-          s.side.saves.items = s.side.saves.items.filter((x) => x !== item);
+        changeSaves((list) => {
+          list.items = list.items.filter((x) => x.message.msgid !== item.message.msgid);
         });
         return true;
       } catch (e) {
