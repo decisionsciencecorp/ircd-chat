@@ -2,7 +2,9 @@
 
 The maintained tree, including the history sidecar and the install guides, is [decisionsciencecorp/ircd-org](https://github.com/decisionsciencecorp/ircd-org). This repository is the earlier client-only tree. The pages are static files: any HTTP server can serve them when `/config.json` names the IRC server and the sidecar.
 
-A privately run, Slack-like web chat client for [dsc-ircd](../ircd). It speaks
+To set up the maintained version with an AI agent, give it [AGENTS.md](AGENTS.md).
+
+A privately run, Slack-like web chat client for [dsc-ircd](https://github.com/decisionsciencecorp/ircd). It speaks
 IRC over a secure WebSocket: no framework, no bundler, no npm dependencies.
 
 ```
